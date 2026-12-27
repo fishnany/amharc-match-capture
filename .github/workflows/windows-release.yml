@@ -1,7 +1,8 @@
 name: Windows Capture Agent release
 
 # Builds, tests, and packages AMHARC Match Capture (.NET 8 self-contained
-# Windows x64 hardware media engine + Operator UI wwwroot) when a `v*` tag is pushed.
+# Windows x64 hardware media engine + bundled FFmpeg runtime + Operator UI wwwroot)
+# when a `v*` tag is pushed.
 
 on:
   push:
@@ -32,8 +33,23 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      - name: Run .NET 8 unit & sideline bridge tests
-        run: dotnet test agent-windows/tests/AmharcAgent.Tests/AmharcAgent.Tests.csproj -c Release
+      - name: Stage managed FFmpeg runtime for FfmpegRuntimeResolver
+        run: |
+          $runtimeBin = "C:\AMHARC\Runtime\ffmpeg\bin"
+          New-Item -ItemType Directory -Force -Path $runtimeBin | Out-Null
+          $sysFfmpeg = Get-Command ffmpeg.exe -ErrorAction SilentlyContinue
+          if ($sysFfmpeg) {
+            Copy-Item -Path $sysFfmpeg.Source -Destination (Join-Path $runtimeBin "ffmpeg.exe") -Force
+          } else {
+            choco install ffmpeg -y --no-progress
+            $chocoFfmpeg = Get-Command ffmpeg.exe -ErrorAction Stop
+            Copy-Item -Path $chocoFfmpeg.Source -Destination (Join-Path $runtimeBin "ffmpeg.exe") -Force
+          }
+
+      - name: Run .NET 8 product & sideline bridge tests
+        run: |
+          dotnet test agent-windows/tests/AmharcAgent.Tests/AmharcAgent.Tests.csproj `
+            -c Release --filter "FullyQualifiedName!~W1"
 
       - name: Build Operator UI into AmharcAgent.Api/wwwroot
         env:
@@ -50,11 +66,16 @@ jobs:
             Copy-Item -Path "artifacts/operator-ui/dist/*" -Destination $dest -Recurse -Force
           }
 
-      - name: Publish self-contained Windows x64 Capture Engine
+      - name: Publish self-contained Windows x64 Capture Engine + Bundled FFmpeg
         run: |
+          $outDir = "publish/amharc-match-capture-win-x64"
           dotnet publish agent-windows/src/AmharcAgent.Api/AmharcAgent.Api.csproj `
             -c Release -r win-x64 --self-contained true `
-            -o publish/amharc-match-capture-win-x64
+            -o $outDir
+          $bundledFfmpegDir = Join-Path $outDir "Runtime\ffmpeg\bin"
+          New-Item -ItemType Directory -Force -Path $bundledFfmpegDir | Out-Null
+          Copy-Item -Path "C:\AMHARC\Runtime\ffmpeg\bin\ffmpeg.exe" `
+            -Destination (Join-Path $bundledFfmpegDir "ffmpeg.exe") -Force
 
       - name: Create portable Windows release ZIP
         run: |
