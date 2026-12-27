@@ -192,14 +192,90 @@ public class SidelineLinkController(
 
         var saved = await matches.UpdateAsync(match, ct);
 
+        // Synchronise subject-bound canonical match clock so BroadcastPresentationStateV1
+        // never throws CLOCK_SUBJECT_REFUSAL and SignalR / broadcast overlays stay live.
+        SynchronizeSubjectClock(
+            saved.MatchId,
+            saved.CurrentPeriod,
+            Math.Max(0, req.ClockSeconds),
+            req.ClockRunning);
+
         // Drive live broadcast overlay (total over-the-bar points = 2pt*2 + 1pt)
         var homeDisplayPts = (saved.HomeTwoPointScores * 2) + saved.HomePoints;
         var awayDisplayPts = (saved.AwayTwoPointScores * 2) + saved.AwayPoints;
+        if (string.IsNullOrWhiteSpace(overlay.State.ActiveTemplateId))
+        {
+            overlay.SetTemplate("standard-scoreboard");
+        }
+        if (!overlay.State.IsVisible)
+        {
+            overlay.ShowScoreboard();
+        }
         overlay.UpdateScore(saved.HomeGoals, homeDisplayPts, saved.AwayGoals, awayDisplayPts);
         overlay.UpdateClock(Math.Max(0, req.ClockSeconds), saved.CurrentPeriod);
         broadcastScheduler?.RequestPublication(saved.MatchId);
 
         return Ok(BuildTelemetrySnapshot(saved));
+    }
+
+    private void SynchronizeSubjectClock(
+        string matchId,
+        int periodNumber,
+        int targetClockSeconds,
+        bool shouldRun)
+    {
+        try
+        {
+            if (clock is ISubjectBoundClockService subjectClock)
+            {
+                ClockState current;
+                try
+                {
+                    current = subjectClock.ReadFor(matchId, s => s);
+                }
+                catch (InvalidOperationException)
+                {
+                    clock.Reset();
+                    subjectClock.StartFor(matchId);
+                    current = subjectClock.ReadFor(matchId, s => s);
+                }
+
+                subjectClock.ApplyFor(matchId, () =>
+                {
+                    if (current.CurrentPeriod != periodNumber)
+                    {
+                        clock.StartPeriod(periodNumber);
+                    }
+                    if (shouldRun && !clock.State.IsRunning)
+                    {
+                        clock.Resume();
+                    }
+                    else if (!shouldRun && clock.State.IsRunning)
+                    {
+                        clock.Pause();
+                    }
+                    if (Math.Abs(clock.State.MatchClockSeconds - targetClockSeconds) >= 1)
+                    {
+                        clock.Correct(targetClockSeconds, "Tagger Pro live sync");
+                    }
+                });
+            }
+            else
+            {
+                if (clock.State.CurrentPeriod != periodNumber)
+                    clock.StartPeriod(periodNumber);
+                if (shouldRun && !clock.State.IsRunning)
+                    clock.Resume();
+                else if (!shouldRun && clock.State.IsRunning)
+                    clock.Pause();
+                if (Math.Abs(clock.State.MatchClockSeconds - targetClockSeconds) >= 1)
+                    clock.Correct(targetClockSeconds, "Tagger Pro live sync");
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Non-fatal clock sync warning for match {MatchId}", matchId);
+        }
     }
 
     /// <summary>
