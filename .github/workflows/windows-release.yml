@@ -1,0 +1,74 @@
+name: Windows Capture Agent release
+
+# Builds, tests, and packages AMHARC Match Capture (.NET 8 self-contained
+# Windows x64 hardware media engine + Operator UI wwwroot) when a `v*` tag is pushed.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.26.1
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Run .NET 8 unit & sideline bridge tests
+        run: dotnet test agent-windows/tests/AmharcAgent.Tests/AmharcAgent.Tests.csproj -c Release
+
+      - name: Build Operator UI into AmharcAgent.Api/wwwroot
+        env:
+          PORT: "5173"
+          BASE_PATH: "/"
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @workspace/operator-ui run build
+          $dest = "agent-windows/src/AmharcAgent.Api/wwwroot"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          if (Test-Path "artifacts/operator-ui/dist/public") {
+            Copy-Item -Path "artifacts/operator-ui/dist/public/*" -Destination $dest -Recurse -Force
+          } elseif (Test-Path "artifacts/operator-ui/dist") {
+            Copy-Item -Path "artifacts/operator-ui/dist/*" -Destination $dest -Recurse -Force
+          }
+
+      - name: Publish self-contained Windows x64 Capture Engine
+        run: |
+          dotnet publish agent-windows/src/AmharcAgent.Api/AmharcAgent.Api.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -o publish/amharc-match-capture-win-x64
+
+      - name: Create portable Windows release ZIP
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev" }
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Compress-Archive -Path "publish/amharc-match-capture-win-x64/*" `
+            -DestinationPath "release-assets/amharc-match-capture-win-x64-$tag.zip" -Force
+
+      - name: Publish GitHub Release (on tag push)
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "AMHARC Match Capture ${{ github.ref_name }}"
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          files: release-assets/*.zip
